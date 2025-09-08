@@ -13,6 +13,54 @@ const supabase = createClient(
   process.env.SUPABASE_SERVICE_ROLE_KEY
 );
 
+// Helper function to download and save video to Supabase storage
+async function saveVideoToStorage(videoUrl, originalFilename = null) {
+  try {
+    console.log('Downloading and saving video to storage...');
+    console.log('Video URL:', videoUrl);
+    
+    // Download the video
+    const videoResponse = await fetch(videoUrl);
+    if (!videoResponse.ok) {
+      throw new Error(`Failed to download video: ${videoResponse.status}`);
+    }
+    
+    const videoBuffer = await videoResponse.arrayBuffer();
+    console.log(`✅ Video downloaded, size: ${videoBuffer.byteLength} bytes`);
+    
+    // Generate unique filename in videos/test folder
+    const filename = `test/${originalFilename || randomUUID()}.mp4`;
+    
+    // Upload to Supabase storage
+    const { data, error } = await supabase.storage
+      .from('videos')
+      .upload(filename, videoBuffer, {
+        contentType: 'video/mp4',
+        cacheControl: '3600',
+        upsert: false
+      });
+
+    if (error) {
+      console.error('Video upload error:', error);
+      throw error;
+    }
+
+    // Get public URL
+    const { data: { publicUrl } } = supabase.storage
+      .from('videos')
+      .getPublicUrl(filename);
+    
+    console.log(`✅ Video uploaded to storage: ${filename}`);
+    console.log(`✅ Video public URL: ${publicUrl}`);
+    
+    return { url: publicUrl, path: filename };
+    
+  } catch (error) {
+    console.error('Failed to save video to storage:', error);
+    return null;
+  }
+}
+
 // Helper function to upload image to Supabase storage and return public URL
 async function uploadImageToStorage(base64Image) {
   try {
@@ -126,7 +174,7 @@ export async function POST(request) {
       prompt: `Create a professional business demo video: ${prompt}. Show a person presenting their business, product, or service in a professional, engaging manner. Professional presentation style, clear communication, business-appropriate setting.`,
       model: mode === 'quality' ? 'veo3' : 'veo3_fast', // Default to veo3_fast for cost optimization (80 vs 400 credits)
       aspectRatio: '16:9',
-      enableFallback: false, // Try without fallback first
+      enableFallback: true, // Enable fallback to handle content policy issues
     };
     
     // Handle image input
@@ -215,13 +263,24 @@ export async function POST(request) {
       }
     }
 
+    // Save video to persistent storage
+    console.log('Saving video to persistent storage...');
+    const videoResult = await saveVideoToStorage(finalVideoUrl, taskId);
+    
+    // Prepare persistent URLs
+    const persistentUrls = {
+      video: videoResult ? videoResult.url : null,
+      video_path: videoResult ? videoResult.path : null,
+      original_video: finalVideoUrl // Keep original Kie.ai URL as backup
+    };
+
     // Calculate costs based on mode (Kie.ai pricing: $0.005 per credit)
     const creditsUsed = mode === 'quality' ? 400 : 80; // veo3 = 400 credits, veo3_fast = 80 credits
     const costPerVideo = creditsUsed * 0.005; // $0.40 for fast, $2.00 for quality
     
     return NextResponse.json({
       success: true,
-      video_url: finalVideoUrl,
+      video_url: videoResult ? videoResult.url : finalVideoUrl, // Use persistent URL if available
       task_id: taskId,
       duration: 8,
       cost: costPerVideo,
@@ -230,6 +289,7 @@ export async function POST(request) {
       contentType,
       prompt_used: prompt,
       generation_time: completedVideo.generation_time || 'N/A',
+      persistent_urls: persistentUrls,
     });
 
   } catch (error) {
